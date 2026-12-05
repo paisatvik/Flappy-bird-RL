@@ -1,0 +1,11 @@
+torch
+transformers
+peft
+gymnasium
+flappy-bird-gymnasium
+pyyaml
+numpy
+tqdm
+pytest
+tensorboard
+wandb
