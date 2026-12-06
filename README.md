@@ -29,7 +29,14 @@ uv run python -m pytest tests/test_smoke.py -v
 
 ### 2. Collect Behavioral Cloning Data
 ```bash
+# Default ("simple") heuristic
 uv run python -m src.expert --episodes 100 --out data/bc_dataset.jsonl
+
+# Velocity-Aware (PD) heuristic
+uv run python -m src.expert --policy pd --margin 0.02 --kd 0.08 --vel-threshold 0.0 --episodes 100
+
+# Look-Ahead / Trajectory heuristic
+uv run python -m src.expert --policy lookahead --horizon 12 --safety-pad 8.0 --episodes 100
 ```
 
 ### 3. Train Stage 1 (Behavioral Cloning)

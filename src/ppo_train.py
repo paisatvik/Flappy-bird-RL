@@ -68,22 +68,27 @@ def train_ppo(cfg: dict, total_updates: int, logger: RunLogger | None = None) ->
         ).to(device)
 
     trainable_params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(trainable_params, lr=cfg.get("ppo_lr", 1e-4))
+    critic_params = list(model.critic_head.parameters())
+    optimizer = torch.optim.AdamW(trainable_params, lr=cfg.get("ppo_lr", 2e-5))
+    critic_optimizer = torch.optim.AdamW(
+        critic_params, lr=cfg.get("critic_warmup_lr", 1e-3)
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     env = FlappyDecisionEnv(frame_skip=cfg.get("frame_skip", 3))
     prompt, _ = env.reset(seed=seed)
     ep_reward = 0.0
 
-    rollout_steps = cfg.get("rollout_steps", 256)
+    rollout_steps = cfg.get("rollout_steps", 1024)
     ppo_epochs = cfg.get("ppo_epochs", 4)
     mini_batch_size = cfg.get("mini_batch_size", 16)
     grad_accum_steps = cfg.get("grad_accum_steps", 2)
-    clip_eps = cfg.get("clip_eps", 0.2)
+    clip_eps = cfg.get("clip_eps", 0.1)
     gamma = cfg.get("gamma", 0.99)
     gae_lambda = cfg.get("gae_lambda", 0.95)
-    ent_coef = cfg.get("ent_coef", 0.01)
-    vf_coef = cfg.get("vf_coef", 0.5)
+    ent_coef = cfg.get("ent_coef", 0.001)
+    vf_coef = cfg.get("vf_coef", 0.25)
+    critic_warmup_updates = cfg.get("critic_warmup_updates", 8)
 
     latest_dir = cfg.get("ppo_checkpoint_dir", "checkpoints/ppo_latest")
     best_dir = cfg.get("ppo_best_checkpoint_dir", "checkpoints/ppo_best")
@@ -123,11 +128,20 @@ def train_ppo(cfg: dict, total_updates: int, logger: RunLogger | None = None) ->
         else:
             _, _, next_value = model.act(prompt, device)
 
+        mean_ep_reward = float(np.mean(completed_rewards)) if completed_rewards else ep_reward
+        if completed_rewards and mean_ep_reward >= best_mean_reward:
+            best_mean_reward = mean_ep_reward
+            model.save_checkpoint(best_dir)
+
         advantages, returns = compute_gae(
             rewards, dones, values, next_value, gamma=gamma, gae_lambda=gae_lambda
         )
         actions_t = torch.tensor(actions, dtype=torch.long)
         old_log_probs_t = torch.tensor(old_log_probs, dtype=torch.float32)
+
+        is_warmup = update <= critic_warmup_updates
+        active_optimizer = critic_optimizer if is_warmup else optimizer
+        active_params = critic_params if is_warmup else trainable_params
 
         model.train()
         policy_losses: List[float] = []
@@ -136,7 +150,7 @@ def train_ppo(cfg: dict, total_updates: int, logger: RunLogger | None = None) ->
 
         for _ in range(ppo_epochs):
             indices = torch.randperm(rollout_steps).tolist()
-            optimizer.zero_grad(set_to_none=True)
+            active_optimizer.zero_grad(set_to_none=True)
             accum_count = 0
 
             for start in range(0, rollout_steps, mini_batch_size):
@@ -148,51 +162,83 @@ def train_ppo(cfg: dict, total_updates: int, logger: RunLogger | None = None) ->
                 mb_returns = returns[mb_idx].to(device)
 
                 inputs = model.tokenize(mb_prompts, device)
-                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=use_amp):
-                    logits, pred_values = model(inputs["input_ids"], inputs["attention_mask"])
-                    logits_fp32 = logits.float()
-                    pred_values_fp32 = pred_values.float()
+                if is_warmup:
+                    # Freeze encoder & actor_head; train only critic_head to avoid Critic Shock
+                    with torch.no_grad(), torch.amp.autocast(
+                        device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                    ):
+                        enc_out = model.encoder(
+                            input_ids=inputs["input_ids"],
+                            attention_mask=inputs["attention_mask"],
+                        )
+                        pooled = model._pool(
+                            enc_out.last_hidden_state, inputs["attention_mask"]
+                        )
+                        logits_fp32 = model.actor_head(pooled).float()
+                        entropy = torch.distributions.Categorical(logits=logits_fp32).entropy().mean()
 
-                    dist = torch.distributions.Categorical(logits=logits_fp32)
-                    new_log_probs = dist.log_prob(mb_actions)
-                    entropy = dist.entropy().mean()
-
-                    ratio = torch.exp(new_log_probs - mb_old_log_probs)
-                    surr1 = ratio * mb_advantages
-                    surr2 = torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps) * mb_advantages
-                    policy_loss = -torch.min(surr1, surr2).mean()
+                    pred_values_fp32 = model.critic_head(pooled.float()).squeeze(-1)
                     value_loss = F.mse_loss(pred_values_fp32, mb_returns)
-                    loss = (policy_loss + vf_coef * value_loss - ent_coef * entropy) / grad_accum_steps
+                    policy_loss = torch.tensor(0.0, device=device)
+                    loss = value_loss / grad_accum_steps
+                else:
+                    with torch.amp.autocast(
+                        device_type=device.type, dtype=amp_dtype, enabled=use_amp
+                    ):
+                        logits, pred_values = model(
+                            inputs["input_ids"], inputs["attention_mask"]
+                        )
+                        logits_fp32 = logits.float()
+                        pred_values_fp32 = pred_values.float()
 
-                if use_scaler:
+                        dist = torch.distributions.Categorical(logits=logits_fp32)
+                        new_log_probs = dist.log_prob(mb_actions)
+                        entropy = dist.entropy().mean()
+
+                        ratio = torch.exp(new_log_probs - mb_old_log_probs)
+                        surr1 = ratio * mb_advantages
+                        surr2 = (
+                            torch.clamp(ratio, 1.0 - clip_eps, 1.0 + clip_eps)
+                            * mb_advantages
+                        )
+                        policy_loss = -torch.min(surr1, surr2).mean()
+                        value_loss = F.mse_loss(pred_values_fp32, mb_returns)
+                        loss = (
+                            policy_loss + vf_coef * value_loss - ent_coef * entropy
+                        ) / grad_accum_steps
+
+                if use_scaler and not is_warmup:
                     scaler.scale(loss).backward()
                 else:
                     loss.backward()
 
                 accum_count += 1
-                if accum_count % grad_accum_steps == 0 or (start + mini_batch_size) >= rollout_steps:
-                    if use_scaler:
-                        scaler.unscale_(optimizer)
-                        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-                        scaler.step(optimizer)
+                if (
+                    accum_count % grad_accum_steps == 0
+                    or (start + mini_batch_size) >= rollout_steps
+                ):
+                    if use_scaler and not is_warmup:
+                        scaler.unscale_(active_optimizer)
+                        torch.nn.utils.clip_grad_norm_(active_params, max_norm=1.0)
+                        scaler.step(active_optimizer)
                         scaler.update()
                     else:
-                        torch.nn.utils.clip_grad_norm_(trainable_params, max_norm=1.0)
-                        optimizer.step()
-                    optimizer.zero_grad(set_to_none=True)
+                        torch.nn.utils.clip_grad_norm_(active_params, max_norm=1.0)
+                        active_optimizer.step()
+                    active_optimizer.zero_grad(set_to_none=True)
 
                 policy_losses.append(float(policy_loss.item()))
                 value_losses.append(float(value_loss.item()))
                 entropies.append(float(entropy.item()))
 
-        mean_ep_reward = float(np.mean(completed_rewards)) if completed_rewards else ep_reward
         mean_pi_loss = float(np.mean(policy_losses))
         mean_v_loss = float(np.mean(value_losses))
         mean_ent = float(np.mean(entropies))
         vram_gb = torch.cuda.max_memory_allocated() / 1e9 if device.type == "cuda" else 0.0
+        phase_tag = " [critic-warmup]" if is_warmup else ""
 
         print(
-            f"Update {update}/{total_updates} | mean_ep_reward={mean_ep_reward:.2f} | "
+            f"Update {update}/{total_updates}{phase_tag} | mean_ep_reward={mean_ep_reward:.2f} | "
             f"pi_loss={mean_pi_loss:.4f} | v_loss={mean_v_loss:.4f} | "
             f"entropy={mean_ent:.4f} | peak_vram={vram_gb:.3f} GB"
         )
@@ -209,9 +255,6 @@ def train_ppo(cfg: dict, total_updates: int, logger: RunLogger | None = None) ->
             )
 
         model.save_checkpoint(latest_dir)
-        if completed_rewards and mean_ep_reward >= best_mean_reward:
-            best_mean_reward = mean_ep_reward
-            model.save_checkpoint(best_dir)
 
     env.close()
     print(f"PPO training complete. Latest checkpoint saved to {latest_dir}")
@@ -221,11 +264,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Memory-safe PPO training for FlappyDecisionEnv.")
     parser.add_argument("--config", type=str, default="config.yaml")
     parser.add_argument("--total-updates", type=int, default=None)
+    parser.add_argument("--critic-warmup-updates", type=int, default=None)
     add_logging_args(parser)
     args = parser.parse_args()
 
     with open(args.config, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+
+    if args.critic_warmup_updates is not None:
+        cfg["critic_warmup_updates"] = args.critic_warmup_updates
 
     total_updates = (
         args.total_updates if args.total_updates is not None else cfg.get("total_updates", 50)

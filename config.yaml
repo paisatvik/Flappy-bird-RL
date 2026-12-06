@@ -3,12 +3,18 @@ max_length: 96
 lora_r: 8
 lora_alpha: 16
 lora_dropout: 0.05
-frame_skip: 3
+frame_skip: 2
 seed: 42
 
 # Behavioral Cloning (BC) parameters
-bc_episodes: 100
-bc_epochs: 3
+expert_policy: "simple"  # "simple", "pd", or "lookahead"
+expert_margin: 0.0
+expert_kd: 0.015
+expert_vel_threshold: 0.0
+expert_horizon: 12
+expert_safety_pad: 8.0
+bc_episodes: 500
+bc_epochs: 5
 bc_batch_size: 32
 bc_lr: 0.0003
 bc_val_split: 0.1
@@ -16,16 +22,18 @@ bc_dataset_path: "data/bc_dataset.jsonl"
 bc_checkpoint_dir: "checkpoints/bc_best"
 
 # PPO parameters
-rollout_steps: 256
+rollout_steps: 1024
 ppo_epochs: 4
 mini_batch_size: 16
 grad_accum_steps: 2
-clip_eps: 0.2
+clip_eps: 0.1
 gamma: 0.99
 gae_lambda: 0.95
-ent_coef: 0.01
-vf_coef: 0.5
-ppo_lr: 0.0001
+ent_coef: 0.001
+vf_coef: 0.25
+ppo_lr: 0.00002
+critic_warmup_updates: 8
+critic_warmup_lr: 0.001
 total_updates: 50
 ppo_checkpoint_dir: "checkpoints/ppo_latest"
 ppo_best_checkpoint_dir: "checkpoints/ppo_best"
