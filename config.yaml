@@ -15,7 +15,7 @@ expert_horizon: 12
 expert_safety_pad: 8.0
 bc_episodes: 500
 bc_epochs: 5
-bc_batch_size: 32
+bc_batch_size: 64
 bc_lr: 0.0003
 bc_val_split: 0.1
 bc_dataset_path: "data/bc_dataset.jsonl"
@@ -24,8 +24,8 @@ bc_checkpoint_dir: "checkpoints/bc_best"
 # PPO parameters
 rollout_steps: 1024
 ppo_epochs: 4
-mini_batch_size: 16
-grad_accum_steps: 2
+mini_batch_size: 64
+grad_accum_steps: 1
 clip_eps: 0.1
 gamma: 0.99
 gae_lambda: 0.95

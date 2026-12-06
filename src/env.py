@@ -9,11 +9,23 @@ import gymnasium as gym
 PIPE_PASS_X_THRESHOLD = (57.0 - 52.0) / 288.0
 
 
+def get_next_two_pipes(
+    obs: Any,
+) -> Tuple[Tuple[float, float, float], Tuple[float, float, float]]:
+    """Return ((x1, top1, bot1), (x2, top2, bot2)) for the next two upcoming pipes."""
+    if float(obs[0]) >= PIPE_PASS_X_THRESHOLD:
+        p1 = (float(obs[0]), float(obs[1]), float(obs[2]))
+        p2 = (float(obs[3]), float(obs[4]), float(obs[5]))
+    else:
+        p1 = (float(obs[3]), float(obs[4]), float(obs[5]))
+        p2 = (float(obs[6]), float(obs[7]), float(obs[8]))
+    return p1, p2
+
+
 def get_next_pipe(obs: Any) -> Tuple[float, float, float]:
     """Return (pipe_x, top_y, bottom_y) for the actual upcoming pipe in front of the bird."""
-    if float(obs[0]) >= PIPE_PASS_X_THRESHOLD:
-        return float(obs[0]), float(obs[1]), float(obs[2])
-    return float(obs[3]), float(obs[4]), float(obs[5])
+    p1, _ = get_next_two_pipes(obs)
+    return p1
 
 
 class FlappyDecisionEnv(gym.Wrapper):
@@ -30,16 +42,23 @@ class FlappyDecisionEnv(gym.Wrapper):
     @staticmethod
     def serialize_obs(obs: Any) -> str:
         """Convert raw 12-dim FlappyBird observation vector into a compact text prompt."""
-        next_pipe_x, next_pipe_top_y, next_pipe_bottom_y = get_next_pipe(obs)
+        (next_pipe_x, top1, bot1), (_, top2, bot2) = get_next_two_pipes(obs)
         player_y = float(obs[9])
         player_vel = float(obs[10])
 
-        gap_center = (next_pipe_top_y + next_pipe_bottom_y) / 2.0
-        dy_to_gap_center = player_y - gap_center
+        gap1_center = (top1 + bot1) / 2.0
+        dy = player_y - gap1_center
+
+        # If the second pipe hasn't spawned on screen yet, obs uses placeholder (1.0, 0.0, 1.0)
+        if top2 == 0.0 and bot2 == 1.0:
+            dy2 = dy
+        else:
+            gap2_center = (top2 + bot2) / 2.0
+            dy2 = player_y - gap2_center
 
         return (
             f'State: {{"y": {player_y:.3f}, "vel": {player_vel:.3f}, '
-            f'"dx": {next_pipe_x:.3f}, "dy": {dy_to_gap_center:.3f}}} | Q: Flap now?'
+            f'"dx": {next_pipe_x:.3f}, "dy": {dy:.3f}, "dy2": {dy2:.3f}}} | Q: Flap now?'
         )
 
     def reset(self, **kwargs: Any) -> Tuple[str, dict]:

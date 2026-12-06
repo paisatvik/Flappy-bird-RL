@@ -7,7 +7,7 @@ from typing import Any
 
 import yaml
 
-from src.env import FlappyDecisionEnv, get_next_pipe
+from src.env import FlappyDecisionEnv, get_next_two_pipes
 
 # Exact physics & geometry constants from flappy_bird_gymnasium
 SCREEN_HEIGHT = 512.0
@@ -18,14 +18,36 @@ PLAYER_FLAP_ACC = -9.0
 PLAYER_MAX_VEL_Y = 10.0
 
 
+def _compute_target_y(raw_obs: Any, margin: float = 0.0) -> tuple[float, float, float]:
+    """Compute Pipe-2-aware target_y inside Pipe 1's gap; returns (target_y, top1, bot1).
+
+    When Pipe 2 is significantly lower than Pipe 1 (large drop), shifts target_y
+    toward the lower part of Pipe 1's gap so gravity gets a head start and the bird
+    avoids hitting Pipe 2's top edge.
+    """
+    (_, top1, bot1), (_, top2, bot2) = get_next_two_pipes(raw_obs)
+    gap1_center = (top1 + bot1) / 2.0
+    target_y = gap1_center
+
+    if not (top2 == 0.0 and bot2 == 1.0):
+        gap2_center = (top2 + bot2) / 2.0
+        gap_drop = gap2_center - gap1_center
+        if gap_drop > 0.05:
+            # Pipe 2 is significantly lower: bias gently toward lower half of Pipe 1
+            # while keeping generous bottom clearance (bird height ≈ 0.047 + 3-frame fall)
+            max_safe_y = bot1 - 0.095
+            target_y = min(gap1_center + 0.25 * gap_drop, max_safe_y)
+
+    return target_y + margin, top1, bot1
+
+
 def heuristic_policy(raw_obs: Any, margin: float = 0.0, **_: Any) -> int:
-    """Simple policy: flap (1) if bird is below gap center and falling, else 0."""
-    _, next_pipe_top_y, next_pipe_bottom_y = get_next_pipe(raw_obs)
+    """Simple policy: flap (1) if bird is below Pipe-2-aware target and falling, else 0."""
+    target_y, _, _ = _compute_target_y(raw_obs, margin=margin)
     player_y = float(raw_obs[9])
     player_vel = float(raw_obs[10])
 
-    gap_center = (next_pipe_top_y + next_pipe_bottom_y) / 2.0
-    if player_y > gap_center + margin and player_vel >= 0.0:
+    if player_y > target_y and player_vel >= 0.0:
         return 1
     return 0
 
@@ -43,12 +65,10 @@ def pd_policy(
     Flaps only when the bird is below the PD-adjusted target and player_vel >= vel_threshold
     (bird is falling or has slowed its upward climb), while avoiding top-pipe overshoot.
     """
-    _, next_pipe_top_y, next_pipe_bottom_y = get_next_pipe(raw_obs)
+    target_y, next_pipe_top_y, _ = _compute_target_y(raw_obs, margin=margin)
     player_y = float(raw_obs[9])
     player_vel = float(raw_obs[10])
 
-    gap_center = (next_pipe_top_y + next_pipe_bottom_y) / 2.0
-    target_y = gap_center + margin
     pd_signal = (player_y - target_y) + kd * player_vel
 
     if pd_signal > 0.0 and player_vel >= vel_threshold and player_y > next_pipe_top_y + 0.08:
@@ -101,14 +121,12 @@ def lookahead_policy(
     - Flaps if coasting would collide with the bottom pipe or ground.
     - Otherwise flaps if the coasting trajectory drops below the gap target.
     """
-    _, next_pipe_top_y, next_pipe_bottom_y = get_next_pipe(raw_obs)
+    target_y, next_pipe_top_y, next_pipe_bottom_y = _compute_target_y(raw_obs, margin=margin)
     top_y_px = next_pipe_top_y * SCREEN_HEIGHT
     bottom_y_px = next_pipe_bottom_y * SCREEN_HEIGHT
     player_y_px = float(raw_obs[9]) * SCREEN_HEIGHT
     player_vel_px = float(raw_obs[10]) * PLAYER_MAX_VEL_Y
-
-    gap_center_px = (top_y_px + bottom_y_px) / 2.0
-    target_y_px = gap_center_px + margin * SCREEN_HEIGHT
+    target_y_px = target_y * SCREEN_HEIGHT
 
     final_noop_y, max_noop_y = _simulate_noop_arc(player_y_px, player_vel_px, horizon=horizon)
     flap_peak_y = _simulate_flap_peak(player_y_px)
